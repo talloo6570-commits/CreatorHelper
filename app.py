@@ -1,4 +1,3 @@
-```python
 import os
 from flask import Flask, request, jsonify
 from google import genai
@@ -415,4 +414,3 @@ def chat():
 
 if __name__ == "__main__":
     app.run()
-```
