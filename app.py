@@ -1,13 +1,21 @@
 import os
 from flask import Flask, request, jsonify
 from google import genai
-from google.genai import types
+from google.genai import types, errors
 
 app = Flask(__name__)
 
 API_KEY = os.environ.get("Creator_API_Key")
 
-client = genai.Client(api_key=API_KEY) if API_KEY else None
+client = genai.Client(
+    api_key=API_KEY,
+    http_options=types.HttpOptions(
+        timeout=10000,
+        retry_options=types.HttpRetryOptions(attempts=2, max_delay=1)
+    )
+) if API_KEY else None
+
+MODEL = os.environ.get("CREATOR_MODEL", "gemini-3.8-flash")
 
 
 @app.route("/")
@@ -131,16 +139,6 @@ def home():
             color: #888888;
         }
 
-        #mute-button {
-            background: #333333;
-            color: white;
-            border: 1px solid #555555;
-            border-radius: 11px;
-            padding: 0 12px;
-            font-size: 14px;
-            font-weight: bold;
-            cursor: pointer;
-        }
         #send-button {
             background: white;
             color: black;
@@ -201,7 +199,6 @@ def home():
     <div id="input-area">
         <div id="input-box">
             <button id="mute-button" type="button" aria-pressed="false">Mute Voice</button>
-
             <input
                 id="message-input"
                 type="text"
@@ -309,6 +306,10 @@ def home():
                     })
                 });
 
+                const responseType = response.headers.get("content-type") || "";
+                if (!responseType.includes("application/json")) {
+                    throw new Error("Creator's server is temporarily unavailable. Please try again.");
+                }
                 const data = await response.json();
 
                 loading.remove();
@@ -343,7 +344,9 @@ def home():
                     "creator"
                 );
 
-                statusText.textContent = "Something went wrong";
+                conversation.pop();
+                if (!input.value) input.value = message;
+                statusText.textContent = "Please try sending again";
             }
 
             sendButton.disabled = false;
@@ -367,49 +370,35 @@ def home():
 @app.route("/chat", methods=["POST"])
 def chat():
     if not client:
-        return jsonify({
-            "error": "Creator's API key is missing. Check Render Environment Variables."
-        }), 500
+        return jsonify({"error": "Creator's API key is missing. Check Render Environment Variables."}), 500
 
     data = request.get_json(silent=True) or {}
-    history = data.get("history", [])
+    history = data.get("history", []) if isinstance(data, dict) else []
 
     if not isinstance(history, list) or not history:
         return jsonify({"error": "Please send a message."}), 400
 
     contents = []
-
     for item in history[-20:]:
         if not isinstance(item, dict):
             continue
-
         role = item.get("role")
         message = item.get("text")
-
-        if role not in ("user", "model"):
+        if role not in ("user", "model") or not isinstance(message, str):
             continue
-
-        if not isinstance(message, str):
-            continue
-
         message = message.strip()
-
-        if not message:
-            continue
-
-        contents.append(
-            types.Content(
+        if message:
+            contents.append(types.Content(
                 role=role,
                 parts=[types.Part.from_text(text=message)]
-            )
-        )
+            ))
 
     if not contents or contents[-1].role != "user":
         return jsonify({"error": "Please send a valid message."}), 400
 
     try:
         response = client.models.generate_content(
-            model="gemini-3.8-flash",
+            model=MODEL,
             contents=contents,
             config=types.GenerateContentConfig(
                 system_instruction=(
@@ -422,19 +411,22 @@ def chat():
                 max_output_tokens=1500
             )
         )
-
         reply = response.text
-
         if not reply:
-            reply = "I couldn't create a response. Please try again."
-
+            return jsonify({"error": "Creator could not produce a text reply. Please try rephrasing your message."}), 422
         return jsonify({"reply": reply})
 
-    except Exception as error:
+    except errors.APIError as error:
+        app.logger.exception("Gemini API failed with status %s", error.code)
+        if error.code == 429:
+            return jsonify({"error": "Creator's API usage limit was reached. Please try again later."}), 429
+        if error.code in (401, 403, 404):
+            return jsonify({"error": "Creator's API configuration needs checking. Check the API key and model in Render."}), 502
+        return jsonify({"error": "Creator's AI service is temporarily unavailable. Please try again."}), 503
+
+    except Exception:
         app.logger.exception("Gemini request failed")
-        return jsonify({
-            "error": "Creator couldn't respond. Please try again later."
-        }), 500
+        return jsonify({"error": "Creator's AI connection failed. Please try again."}), 503
 
 
 if __name__ == "__main__":
